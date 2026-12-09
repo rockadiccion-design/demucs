@@ -5,6 +5,7 @@ julius>=0.2.3
 lameenc>=1.2
 openunmix
 pyyaml
+soundfile>=0.10.3
 torch>=1.8.1
 torchaudio>=0.8,<2.1
 tqdm

@@ -13,6 +13,7 @@ import numpy as np
 import torch
 import torchaudio as ta
 import typing as tp
+import soundfile as sf
 
 from .utils import temp_filenames
 
@@ -251,15 +252,16 @@ def save_audio(wav: torch.Tensor,
     suffix = path.suffix.lower()
     if suffix == ".mp3":
         encode_mp3(wav, path, samplerate, bitrate, preset, verbose=True)
-    elif suffix == ".wav":
-        if as_float:
-            bits_per_sample = 32
-            encoding = 'PCM_F'
+    elif suffix in {".wav", ".flac"}:
+        if suffix == ".wav":
+            wav_subtypes = {16: "PCM_16", 24: "PCM_24", 32: "PCM_32"}
+            subtype = "FLOAT" if as_float else wav_subtypes[bits_per_sample]
+            file_format = "WAV"
         else:
-            encoding = 'PCM_S'
-        ta.save(str(path), wav, sample_rate=samplerate,
-                encoding=encoding, bits_per_sample=bits_per_sample)
-    elif suffix == ".flac":
-        ta.save(str(path), wav, sample_rate=samplerate, bits_per_sample=bits_per_sample)
+            # FLAC stores integer PCM, so float output only applies to WAV.
+            subtype = "PCM_24" if bits_per_sample >= 24 else "PCM_16"
+            file_format = "FLAC"
+        audio = np.ascontiguousarray(wav.detach().cpu().numpy().T)
+        sf.write(str(path), audio, samplerate, format=file_format, subtype=subtype)
     else:
         raise ValueError(f"Invalid suffix for path: {suffix}")
