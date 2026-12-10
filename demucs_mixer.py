@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 import sounddevice as sd
@@ -23,13 +24,18 @@ class MixerWindow:
         self.playing = False
         self.closed = False
         self.seeking = False
+        self.exporting = False
         self.stream: sd.OutputStream | None = None
         self.canvases: dict[str, tk.Canvas] = {}
         self.mute: dict[str, bool] = {}
         self.solo: dict[str, bool] = {}
         self.gain: dict[str, float] = {}
+        self.gain_vars: dict[str, tk.DoubleVar] = {}
+        self.gain_text_vars: dict[str, tk.StringVar] = {}
         self.mute_vars: dict[str, tk.BooleanVar] = {}
         self.solo_vars: dict[str, tk.BooleanVar] = {}
+        self.export_messages: queue.Queue[tuple[str, str, float | None]] = queue.Queue()
+        self.export_status = tk.StringVar(value="")
 
         paths = sorted(folder.glob("*.wav"), key=lambda p: p.name.lower())
         if not paths:
@@ -84,7 +90,7 @@ class MixerWindow:
             self.gain[name] = 1.0
             row = ttk.Frame(outer, padding=(0, 5))
             row.pack(fill="x")
-            row.columnconfigure(4, weight=1)
+            row.columnconfigure(6, weight=1)
             ttk.Label(row, text=name.capitalize(), width=11).grid(row=0, column=0, sticky="w")
             self.mute_vars[name] = tk.BooleanVar(value=False)
             self.solo_vars[name] = tk.BooleanVar(value=False)
@@ -92,17 +98,40 @@ class MixerWindow:
                             command=lambda n=name: self._toggle("mute", n)).grid(row=0, column=1, padx=2)
             ttk.Checkbutton(row, text="S", width=2, variable=self.solo_vars[name],
                             command=lambda n=name: self._toggle("solo", n)).grid(row=0, column=2, padx=2)
-            volume = tk.DoubleVar(value=1.0)
-            ttk.Scale(row, from_=0, to=1, variable=volume,
+            volume = tk.DoubleVar(value=100)
+            self.gain_vars[name] = volume
+            volume_text = tk.StringVar(value="100")
+            self.gain_text_vars[name] = volume_text
+            ttk.Scale(row, from_=0, to=100, variable=volume,
                       command=lambda value, n=name: self._set_gain(n, value),
-                      length=110).grid(row=0, column=3, padx=8)
+                      length=125).grid(row=0, column=3, padx=8)
+            volume_entry = ttk.Spinbox(
+                row,
+                from_=0,
+                to=100,
+                increment=1,
+                width=4,
+                textvariable=volume_text,
+                command=lambda n=name: self._commit_gain(n),
+            )
+            volume_entry.grid(row=0, column=4, padx=(0, 2))
+            volume_entry.bind("<Return>", lambda _event, n=name: self._commit_gain(n))
+            volume_entry.bind("<FocusOut>", lambda _event, n=name: self._commit_gain(n))
+            ttk.Label(row, text="%").grid(row=0, column=5, sticky="w")
             canvas = tk.Canvas(row, height=68, background="#101820", highlightthickness=0)
-            canvas.grid(row=0, column=4, sticky="ew")
+            canvas.grid(row=0, column=6, sticky="ew")
             canvas.bind("<Configure>", lambda _e, n=name: self._draw_wave(n))
             self.canvases[name] = canvas
             self._draw_wave(name)
 
-        ttk.Label(outer, text="M silencia · S reproduce solo esa pista · ajusta el volumen con el deslizador.").pack(anchor="w", pady=(10, 0))
+        actions = ttk.Frame(outer)
+        actions.pack(fill="x", pady=(10, 0))
+        ttk.Label(actions, text="M silencia · S reproduce solo esa pista.").pack(side="left")
+        self.reset_button = ttk.Button(actions, text="Restablecer", command=self.reset_mix)
+        self.reset_button.pack(side="right", padx=(6, 0))
+        self.export_button = ttk.Button(actions, text="Exportar mezcla WAV…", command=self.export_mix)
+        self.export_button.pack(side="right")
+        ttk.Label(outer, textvariable=self.export_status).pack(anchor="w", pady=(5, 0))
 
     def _draw_wave(self, name: str) -> None:
         canvas = self.canvases.get(name)
@@ -149,13 +178,92 @@ class MixerWindow:
                 self.playing = False
         if end <= start:
             return
-        any_solo = any(solo.values())
+        mix = self._mix_block(start, end, mute, solo, gain)
+        outdata[:end - start] = np.clip(mix, -1.0, 1.0)
+
+    def _mix_block(
+        self,
+        start: int,
+        end: int,
+        mute: dict[str, bool],
+        solo: dict[str, bool],
+        gain: dict[str, float],
+    ) -> np.ndarray:
         mix = np.zeros((end - start, 2), dtype=np.float32)
+        any_solo = any(solo.values())
         for name, data in self.tracks.items():
             if mute[name] or (any_solo and not solo[name]):
                 continue
             mix += data[start:end] * gain[name]
-        outdata[:end - start] = np.clip(mix, -1.0, 1.0)
+        return mix
+
+    def reset_mix(self) -> None:
+        for name, variable in self.gain_vars.items():
+            variable.set(100)
+            self.gain_text_vars[name].set("100")
+        for variable in self.mute_vars.values():
+            variable.set(False)
+        for variable in self.solo_vars.values():
+            variable.set(False)
+        with self.lock:
+            for name in self.tracks:
+                self.gain[name] = 1.0
+                self.mute[name] = False
+                self.solo[name] = False
+        self.export_status.set("Volúmenes restablecidos al 100 %; M y S desactivados.")
+
+    def export_mix(self) -> None:
+        output = filedialog.asksaveasfilename(
+            parent=self.window,
+            title="Guardar mezcla WAV",
+            initialdir=str(self.folder),
+            initialfile=f"mezcla_{self.folder.name}.wav",
+            defaultextension=".wav",
+            filetypes=[("Audio WAV", "*.wav")],
+        )
+        if not output:
+            return
+        with self.lock:
+            settings = (self.mute.copy(), self.solo.copy(), self.gain.copy())
+        self.exporting = True
+        self.export_button.configure(state="disabled")
+        self.export_status.set("Preparando la mezcla y evitando saturación…")
+        threading.Thread(
+            target=self._write_mix,
+            args=(Path(output), *settings),
+            daemon=True,
+        ).start()
+
+    def _write_mix(
+        self,
+        output: Path,
+        mute: dict[str, bool],
+        solo: dict[str, bool],
+        gain: dict[str, float],
+    ) -> None:
+        try:
+            block_size = 65536
+            peak = 0.0
+            for start in range(0, self.total_frames, block_size):
+                end = min(start + block_size, self.total_frames)
+                block = self._mix_block(start, end, mute, solo, gain)
+                if block.size:
+                    peak = max(peak, float(np.max(np.abs(block))))
+            # Only attenuate if needed; never boost the mix above the chosen track levels.
+            master_gain = min(1.0, 0.98 / peak) if peak > 0 else 1.0
+            with sf.SoundFile(
+                output,
+                mode="w",
+                samplerate=self.sample_rate,
+                channels=2,
+                subtype="PCM_24",
+            ) as wav_file:
+                for start in range(0, self.total_frames, block_size):
+                    end = min(start + block_size, self.total_frames)
+                    wav_file.write(self._mix_block(start, end, mute, solo, gain) * master_gain)
+            self.export_messages.put(("done", str(output), master_gain))
+        except Exception as exc:
+            self.export_messages.put(("error", str(exc), None))
 
     def toggle_play(self) -> None:
         try:
@@ -184,9 +292,19 @@ class MixerWindow:
             vars_by_control = self.mute_vars if control == "mute" else self.solo_vars
             values[name] = vars_by_control[name].get()
 
-    def _set_gain(self, name: str, value: str) -> None:
+    def _set_gain(self, name: str, value: str | float) -> None:
+        percent = max(0, min(100, int(round(float(value)))))
+        self.gain_vars[name].set(percent)
+        self.gain_text_vars[name].set(str(percent))
         with self.lock:
-            self.gain[name] = float(value)
+            self.gain[name] = percent / 100.0
+
+    def _commit_gain(self, name: str) -> None:
+        try:
+            value = float(self.gain_text_vars[name].get().strip())
+        except ValueError:
+            value = self.gain[name] * 100
+        self._set_gain(name, value)
 
     def _refresh(self) -> None:
         if self.closed:
@@ -200,6 +318,21 @@ class MixerWindow:
         self.play_button.configure(text="Pausar" if playing else "Reproducir")
         for name in self.canvases:
             self._draw_playhead(name)
+        try:
+            kind, value, master_gain = self.export_messages.get_nowait()
+            self.exporting = False
+            self.export_button.configure(state="normal")
+            if kind == "done":
+                if master_gain is not None and master_gain < 1.0:
+                    self.export_status.set("Mezcla guardada con reducción automática de picos.")
+                else:
+                    self.export_status.set("Mezcla guardada sin aumentar los niveles.")
+                messagebox.showinfo("Mezcla exportada", f"Se guardó el WAV en:\n{value}", parent=self.window)
+            else:
+                self.export_status.set("No se pudo exportar la mezcla.")
+                messagebox.showerror("Error al exportar", value, parent=self.window)
+        except queue.Empty:
+            pass
         self.window.after(100, self._refresh)
 
     @staticmethod
@@ -208,6 +341,9 @@ class MixerWindow:
         return f"{value // 60:02d}:{value % 60:02d}"
 
     def close(self) -> None:
+        if self.exporting:
+            messagebox.showinfo("Exportación en curso", "Espera a que termine de guardarse la mezcla.", parent=self.window)
+            return
         self.closed = True
         if self.stream is not None:
             self.stream.close()

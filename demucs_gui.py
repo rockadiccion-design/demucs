@@ -30,9 +30,15 @@ class DemucsWindow:
         self.output_path = tk.StringVar(
             value=str(Path.home() / "Music" / "DemucsSalida")
         )
-        self.output_format = tk.StringVar(value="MP3")
+        self.output_format = tk.StringVar(value="WAV")
         self.status = tk.StringVar(value="Elige una canción para comenzar.")
         self.messages: queue.Queue[tuple[str, Union[str, int]]] = queue.Queue()
+        from demucs_library import SongLibrary
+
+        self.library = SongLibrary()
+        self.library_window = None
+        self.selected_library_song: dict[str, str] | None = None
+        self.current_audio: Path | None = None
 
         self._build()
         self.root.after(100, self._poll_messages)
@@ -83,17 +89,14 @@ class DemucsWindow:
         controls = ttk.Frame(outer)
         controls.pack(fill="x", pady=(0, 10))
         self.run_button = ttk.Button(
-            controls, text="Separar canción", command=self._start
+            controls, text="Separar canción", command=self._perform_selected_action
         )
         self.run_button.pack(side="left")
         ttk.Button(
             controls, text="Abrir carpeta de salida", command=self._open_output
         ).pack(side="left", padx=(8, 0))
         ttk.Button(
-            controls, text="Mezclar pistas WAV…", command=self._open_mixer
-        ).pack(side="left", padx=(8, 0))
-        ttk.Button(
-            controls, text="Mezclar pistas WAV…", command=self._open_mixer
+            controls, text="Biblioteca…", command=self._open_library
         ).pack(side="left", padx=(8, 0))
         self.spinner = ttk.Progressbar(controls, mode="indeterminate", length=180)
         self.spinner.pack(side="right", fill="x", expand=True, padx=(12, 0))
@@ -112,6 +115,9 @@ class DemucsWindow:
         )
         if path:
             self.audio_path.set(path)
+            self.selected_library_song = None
+            self.status.set("Canción lista para separar.")
+            self._update_primary_action()
 
     def _choose_output(self) -> None:
         path = filedialog.askdirectory(title="Elige la carpeta de salida")
@@ -138,6 +144,12 @@ class DemucsWindow:
             return
 
         output.mkdir(parents=True, exist_ok=True)
+        if (
+            self.selected_library_song is None
+            or Path(self.selected_library_song.get("source", "")).resolve() != audio.resolve()
+        ):
+            self.selected_library_song = None
+        self.current_audio = audio
         command = [
             sys.executable,
             "-m",
@@ -189,6 +201,7 @@ class DemucsWindow:
                     self.run_button.configure(state="normal")
                     if value == 0:
                         self.status.set("Separación terminada.")
+                        self._register_completed_song()
                         messagebox.showinfo(
                             "Listo", "Las pistas se guardaron en la carpeta de salida."
                         )
@@ -217,42 +230,125 @@ class DemucsWindow:
         except OSError as exc:
             messagebox.showerror("No se pudo abrir", str(exc))
 
-    def _open_mixer(self) -> None:
-        folder = filedialog.askdirectory(
-            title="Elige la carpeta con las pistas WAV",
-            initialdir=self.output_path.get(),
-        )
-        if folder:
-            try:
-                from demucs_mixer import open_mixer
-
-                open_mixer(self.root, Path(folder))
-            except ImportError as exc:
-                messagebox.showerror(
-                    "Falta sounddevice",
-                    "Instálalo en el entorno (demucs) con:\n\n"
-                    "python -m pip install sounddevice\n\n"
-                    f"Detalle: {exc}",
-                )
-
-    def _open_mixer(self) -> None:
-        folder = filedialog.askdirectory(
-            title="Elige la carpeta con las pistas WAV",
-            initialdir=self.output_path.get(),
-        )
-        if not folder:
-            return
+    def _open_mixer_folder(self, folder: Path) -> None:
         try:
             from demucs_mixer import open_mixer
 
-            open_mixer(self.root, Path(folder))
+            open_mixer(self.root, folder)
         except ImportError as exc:
             messagebox.showerror(
-                "Falta el componente de audio",
-                "Instala sounddevice desde el entorno demucs con:\n\n"
+                "Falta sounddevice",
+                "Instálalo en el entorno (demucs) con:\n\n"
                 "python -m pip install sounddevice\n\n"
                 f"Detalle: {exc}",
             )
+
+    def _open_library(self) -> None:
+        if self.library_window is not None:
+            try:
+                if self.library_window.window.winfo_exists():
+                    self.library_window.window.lift()
+                    self.library_window.refresh()
+                    return
+            except tk.TclError:
+                pass
+        from demucs_library import LibraryWindow
+
+        self.library_window = LibraryWindow(
+            self.root,
+            self.library,
+            self._select_library_song,
+        )
+
+    def _select_library_song(self, song: dict[str, str] | None) -> None:
+        if song is None:
+            self.selected_library_song = None
+            self.status.set("No hay una canción seleccionada de la biblioteca.")
+            self._update_primary_action()
+            return
+        self.selected_library_song = song
+        source = song.get("source", "")
+        self.audio_path.set(source if source and Path(source).is_file() else "")
+        stems = Path(song["stems"]) if song.get("stems") else None
+        if stems and stems.is_dir() and stems.parent.name.casefold() == "htdemucs":
+            self.output_path.set(str(stems.parent.parent))
+        self._update_primary_action()
+
+    def _update_primary_action(self) -> None:
+        song = self.selected_library_song
+        if song is None:
+            self.run_button.configure(text="Separar canción", state="normal")
+            return
+
+        folder = Path(song["stems"]) if song.get("stems") else None
+        has_wav = bool(folder and folder.is_dir() and any(folder.glob("*.wav")))
+        has_mp3 = bool(folder and folder.is_dir() and any(folder.glob("*.mp3")))
+        source = song.get("source", "")
+        has_source = bool(source and Path(source).is_file())
+        title = song.get("title", "canción")
+
+        if has_wav:
+            self.run_button.configure(text="Abrir mezclador", state="normal")
+            self.status.set(f"{title}: lista para escuchar en el mezclador.")
+        elif has_source and has_mp3:
+            self.run_button.configure(text="Separar en WAV", state="normal")
+            self.status.set(f"{title}: solo tiene MP3; se volverá a separar en WAV.")
+        elif has_source:
+            self.run_button.configure(text="Separar canción", state="normal")
+            self.status.set(f"{title}: lista para separar.")
+        else:
+            self.run_button.configure(text="Sin pistas WAV", state="disabled")
+            self.status.set(f"{title}: no hay un original ni pistas WAV para abrir.")
+
+    def _perform_selected_action(self) -> None:
+        song = self.selected_library_song
+        if song is None:
+            self._start()
+            return
+
+        folder = Path(song["stems"]) if song.get("stems") else None
+        if folder and folder.is_dir() and any(folder.glob("*.wav")):
+            self._open_mixer_folder(folder)
+            return
+
+        source = song.get("source", "")
+        if not source or not Path(source).is_file():
+            messagebox.showinfo(
+                "No se puede procesar",
+                "Esta entrada no tiene archivo original ni pistas WAV.",
+            )
+            return
+        self.audio_path.set(source)
+        if folder and folder.is_dir() and any(folder.glob("*.mp3")):
+            self.output_format.set("WAV")
+        self._start()
+
+    def _register_completed_song(self) -> None:
+        if self.current_audio is None:
+            return
+        model_folder = Path(self.output_path.get()) / "htdemucs"
+        stem_folder = model_folder / self.current_audio.stem
+        if not stem_folder.is_dir() and model_folder.is_dir():
+            candidates = [
+                path for path in model_folder.iterdir()
+                if path.is_dir() and (any(path.glob("*.wav")) or any(path.glob("*.mp3")))
+            ]
+            if candidates:
+                stem_folder = max(candidates, key=lambda path: path.stat().st_mtime)
+        self.library.add_song(
+            self.current_audio,
+            stem_folder if stem_folder.is_dir() else None,
+        )
+        self.selected_library_song = next(
+            song for song in self.library.songs
+            if song.get("source", "").casefold() == str(self.current_audio.resolve()).casefold()
+        )
+        self._update_primary_action()
+        if self.library_window is not None:
+            try:
+                self.library_window.refresh()
+            except tk.TclError:
+                pass
 
 
 if __name__ == "__main__":
