@@ -89,6 +89,12 @@ class DemucsWindow:
         ttk.Button(
             controls, text="Abrir carpeta de salida", command=self._open_output
         ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            controls, text="Mezclar pistas WAV…", command=self._open_mixer
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            controls, text="Mezclar pistas WAV…", command=self._open_mixer
+        ).pack(side="left", padx=(8, 0))
         self.spinner = ttk.Progressbar(controls, mode="indeterminate", length=180)
         self.spinner.pack(side="right", fill="x", expand=True, padx=(12, 0))
 
@@ -210,6 +216,43 @@ class DemucsWindow:
             os.startfile(str(path))
         except OSError as exc:
             messagebox.showerror("No se pudo abrir", str(exc))
+
+    def _open_mixer(self) -> None:
+        folder = filedialog.askdirectory(
+            title="Elige la carpeta con las pistas WAV",
+            initialdir=self.output_path.get(),
+        )
+        if folder:
+            try:
+                from demucs_mixer import open_mixer
+
+                open_mixer(self.root, Path(folder))
+            except ImportError as exc:
+                messagebox.showerror(
+                    "Falta sounddevice",
+                    "Instálalo en el entorno (demucs) con:\n\n"
+                    "python -m pip install sounddevice\n\n"
+                    f"Detalle: {exc}",
+                )
+
+    def _open_mixer(self) -> None:
+        folder = filedialog.askdirectory(
+            title="Elige la carpeta con las pistas WAV",
+            initialdir=self.output_path.get(),
+        )
+        if not folder:
+            return
+        try:
+            from demucs_mixer import open_mixer
+
+            open_mixer(self.root, Path(folder))
+        except ImportError as exc:
+            messagebox.showerror(
+                "Falta el componente de audio",
+                "Instala sounddevice desde el entorno demucs con:\n\n"
+                "python -m pip install sounddevice\n\n"
+                f"Detalle: {exc}",
+            )
 
 
 if __name__ == "__main__":
